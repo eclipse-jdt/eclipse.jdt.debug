@@ -1,5 +1,5 @@
 /*******************************************************************************
- * Copyright (c) 2000, 2025 IBM Corporation and others.
+ * Copyright (c) 2000, 2026 IBM Corporation and others.
  *
  * This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License 2.0
@@ -22,6 +22,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import org.eclipse.core.resources.IMarker;
 import org.eclipse.core.runtime.CoreException;
@@ -31,6 +32,7 @@ import org.eclipse.debug.core.DebugEvent;
 import org.eclipse.debug.core.DebugPlugin;
 import org.eclipse.debug.core.IDebugEventSetListener;
 import org.eclipse.debug.core.model.Breakpoint;
+import org.eclipse.debug.core.model.IBreakpoint;
 import org.eclipse.debug.core.model.IDebugTarget;
 import org.eclipse.jdt.debug.core.IJavaBreakpoint;
 import org.eclipse.jdt.debug.core.IJavaBreakpointListener;
@@ -178,6 +180,46 @@ public abstract class JavaBreakpoint extends Breakpoint implements IJavaBreakpoi
 			EXPIRED, ENABLED };
 
 	private boolean disableOnHit;
+
+	private IJavaBreakpoint dependentBreakpoint;
+
+	private volatile boolean hasHit;
+
+	/**
+	 * Whether this breakpoint, which waits for another breakpoint, has already been released by it. Used to tell when every breakpoint that waits
+	 * for the same prerequisite has been hit, so the hit state of the prerequisite can be reset.
+	 */
+	private volatile boolean dependencyReleased;
+
+	private final Object fResumeOnHitLock = new Object();
+
+	/**
+	 * Breakpoint attribute storing whether this breakpoint acts as a dependency breakpoint (value
+	 * <code>"org.eclipse.jdt.debug.core.isDependencyBreakpoint"</code>). This attribute is stored as a <code>boolean</code>.
+	 *
+	 */
+	protected static final String IS_DEPENDENCY_BREAKPOINT = "org.eclipse.jdt.debug.core.isDependencyBreakpoint"; //$NON-NLS-1$
+
+	/**
+	 * Breakpoint attribute storing whether a dependent breakpoint is configured and enabled for this breakpoint (value
+	 * <code>"org.eclipse.jdt.debug.core.dependentBreakpointEnabled"</code>). This attribute is stored as a <code>boolean</code>.
+	 *
+	 */
+	protected static final String DEPENDENT_BREAKPOINT_ENABLED = "org.eclipse.jdt.debug.core.dependentBreakpointEnabled"; //$NON-NLS-1$
+
+	/**
+	 * Breakpoint attribute storing the dependency identifier (see {@link #DEPENDENCY_ID}) of the dependent breakpoint associated with this
+	 * breakpoint (value <code>"org.eclipse.jdt.debug.core.dependentBreakpoint"</code>). This attribute is stored as a <code>String</code>.
+	 *
+	 */
+	protected static final String DEPENDENT_BREAKPOINT = "org.eclipse.jdt.debug.core.dependentBreakpoint"; //$NON-NLS-1$
+
+	/**
+	 * Breakpoint attribute storing a logical identifier of this breakpoint that is used to reference it as a dependency (value
+	 * <code>"org.eclipse.jdt.debug.core.dependencyId"</code>). Unlike the marker id, it is part of the marker attributes and therefore survives
+	 * export / import of breakpoints. This attribute is stored as a <code>String</code>.
+	 */
+	protected static final String DEPENDENCY_ID = "org.eclipse.jdt.debug.core.dependencyId"; //$NON-NLS-1$
 
 	public JavaBreakpoint() {
 		fRequestsByTarget = new HashMap<>(1);
@@ -401,6 +443,199 @@ public abstract class JavaBreakpoint extends Breakpoint implements IJavaBreakpoi
 		return !suspend(thread, suspendVote); // Resume if suspend fails
 	}
 
+	@Override
+	public boolean hasBeenHit() {
+		return hasHit;
+	}
+
+
+	@Override
+	public void setHit(boolean hasHit) {
+		this.hasHit = hasHit;
+	}
+
+	/**
+	 * Returns whether this breakpoint has already been released by the breakpoint it waits for.
+	 */
+	public boolean isDependencyReleased() {
+		return dependencyReleased;
+	}
+
+	/**
+	 * Sets whether this breakpoint has already been released by the breakpoint it waits for.
+	 */
+	public void setDependencyReleased(boolean released) {
+		this.dependencyReleased = released;
+	}
+
+	/**
+	 * Resets the runtime state used by breakpoint dependencies ("has been hit" and "released by its prerequisite"). It is valid for one launch
+	 * only, and is reset when a new launch starts.
+	 */
+	public void resetDependencyState() {
+		hasHit = false;
+		dependencyReleased = false;
+	}
+
+	/**
+	 * Atomically checks that this breakpoint's suspend policy is {@link IJavaBreakpoint#RESUME_ON_HIT} and, if so, marks it as hit and switches the
+	 * policy to {@link IJavaBreakpoint#SUSPEND_THREAD}. Concurrent hits are serialized so that only one of them consumes the one-shot resume.
+	 *
+	 * @return <code>true</code> if the caller consumed the one-shot resume (and should resume the thread), <code>false</code> if the policy was
+	 *         already consumed by another hit
+	 * @throws CoreException
+	 *             if the suspend policy cannot be read or updated
+	 */
+	public boolean consumeResumeOnHit() throws CoreException {
+		synchronized (fResumeOnHitLock) {
+			if (getSuspendPolicy() != IJavaBreakpoint.RESUME_ON_HIT) {
+				return false;
+			}
+			setHit(true);
+			setSuspendPolicy(IJavaBreakpoint.SUSPEND_THREAD);
+			return true;
+		}
+	}
+
+	@Override
+	public void setDependencyBreakpoint(boolean isDependency) throws CoreException {
+		setAttribute(IS_DEPENDENCY_BREAKPOINT, isDependency);
+	}
+
+	@Override
+	public boolean isDependencyBreakpoint() throws CoreException {
+		return ensureMarker().getAttribute(IS_DEPENDENCY_BREAKPOINT, false);
+	}
+
+	/**
+	 * Returns the logical dependency identifier of the given breakpoint, creating and persisting it if it does not have one yet.
+	 */
+	private static String getOrCreateDependencyId(IJavaBreakpoint breakpoint) throws CoreException {
+		if (breakpoint instanceof JavaBreakpoint javaBreakpoint) {
+			String id = javaBreakpoint.ensureMarker().getAttribute(DEPENDENCY_ID, null);
+			if (id == null) {
+				id = UUID.randomUUID().toString();
+				javaBreakpoint.setAttribute(DEPENDENCY_ID, id);
+			}
+			return id;
+		}
+		return String.valueOf(breakpoint.getMarker().getId());
+	}
+
+	/**
+	 * Returns the logical dependency identifier of the given breakpoint or <code>null</code> if it has none. Does not modify the breakpoint.
+	 */
+	private static String getDependencyId(IJavaBreakpoint breakpoint) throws CoreException {
+		if (breakpoint instanceof JavaBreakpoint javaBreakpoint) {
+			return javaBreakpoint.ensureMarker().getAttribute(DEPENDENCY_ID, null);
+		}
+		return breakpoint.getMarker() == null ? null : String.valueOf(breakpoint.getMarker().getId());
+	}
+
+	@Override
+	public void setDependentBreakpoint(IJavaBreakpoint waitingBp) throws CoreException {
+		IJavaBreakpoint currentDependent = getDependentBreakpoint();
+		if (currentDependent == null) {
+			setAttribute(DEPENDENT_BREAKPOINT, getOrCreateDependencyId(waitingBp));
+			dependentBreakpoint = waitingBp;
+			setDependencyEnabled(true);
+			return;
+		}
+		if (!currentDependent.equals(waitingBp)) {
+			setAttribute(DEPENDENT_BREAKPOINT, getOrCreateDependencyId(waitingBp));
+			if (currentDependent.getMarker() != null && currentDependent.getMarker().exists() && !isReferencedByOtherBreakpoint(currentDependent)) {
+				currentDependent.setDependencyBreakpoint(false);
+				if (currentDependent.getSuspendPolicy() == IJavaBreakpoint.RESUME_ON_HIT) {
+					currentDependent.setSuspendPolicy(IJavaBreakpoint.SUSPEND_THREAD);
+				}
+			}
+			dependentBreakpoint = waitingBp;
+			setDependencyEnabled(true);
+		}
+	}
+
+	private boolean isReferencedByOtherBreakpoint(IJavaBreakpoint currentDependencyBp) throws CoreException {
+		for (IBreakpoint breakpoint : DebugPlugin.getDefault().getBreakpointManager().getBreakpoints()) {
+			if (breakpoint instanceof IJavaBreakpoint javaBreakpoint && javaBreakpoint.hasDependentBreakpoint()
+					&& !javaBreakpoint.equals(this)) {
+				IJavaBreakpoint dependencyBp = javaBreakpoint.getDependentBreakpoint();
+				if (dependencyBp != null && dependencyBp == currentDependencyBp) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	@Override
+	public void removeDependentBreakpoint() throws CoreException {
+		IJavaBreakpoint currentDependent = getDependentBreakpoint();
+		setAttribute(DEPENDENT_BREAKPOINT, null);
+		dependentBreakpoint = null;
+		setDependencyEnabled(false);
+		if (currentDependent != null && !isReferencedByOtherBreakpoint(currentDependent)) {
+			currentDependent.setDependencyBreakpoint(false);
+			if (currentDependent.getSuspendPolicy() == IJavaBreakpoint.RESUME_ON_HIT) {
+				currentDependent.setSuspendPolicy(IJavaBreakpoint.SUSPEND_THREAD);
+			}
+		}
+	}
+
+	@Override
+	public IJavaBreakpoint getDependentBreakpoint() throws CoreException {
+		if (dependentBreakpoint != null) {
+			return dependentBreakpoint;
+		}
+		String value = ensureMarker().getAttribute(DEPENDENT_BREAKPOINT, null);
+		if (value != null && dependentBreakpoint == null) {
+			IBreakpoint[] breakpoints = DebugPlugin.getDefault().getBreakpointManager().getBreakpoints();
+
+			for (IBreakpoint bp : breakpoints) {
+				if (bp instanceof IJavaBreakpoint javaBp && javaBp.getMarker() != null && value.equals(getDependencyId(javaBp))) {
+					dependentBreakpoint = javaBp;
+					break;
+				}
+			}
+			if (dependentBreakpoint == null) {
+				// Stale reference (breakpoint removed) - clear persisted dependency.
+				setAttribute(DEPENDENT_BREAKPOINT, null);
+				setDependencyEnabled(false);
+			}
+		}
+		return dependentBreakpoint;
+	}
+
+	@Override
+	public boolean hasDependentBreakpoint() throws CoreException {
+		if (dependentBreakpoint == null) {
+			String id = ensureMarker().getAttribute(DEPENDENT_BREAKPOINT, null);
+			if (id == null) {
+				return false;
+			}
+			// Try to resolve the breakpoint; this also clears stale ids.
+			getDependentBreakpoint();
+			if (dependentBreakpoint == null) {
+				return false;
+			}
+		}
+		if (!dependentBreakpoint.isRegistered()) { // stale breakpoints.
+			removeDependentBreakpoint();
+			setDependencyEnabled(false);
+			return false;
+		}
+		return true;
+	}
+
+	@Override
+	public boolean isDependencyEnabled() throws CoreException {
+		return ensureMarker().getAttribute(DEPENDENT_BREAKPOINT_ENABLED, false);
+	}
+
+	@Override
+	public void setDependencyEnabled(boolean enabled) throws CoreException {
+		setAttribute(DEPENDENT_BREAKPOINT_ENABLED, enabled);
+	}
+
 	/**
 	 * Delegates to the given thread to suspend, and returns whether the thread
 	 * suspended It is possible that the thread will not suspend as directed by
@@ -473,9 +708,28 @@ public abstract class JavaBreakpoint extends Breakpoint implements IJavaBreakpoi
 		}
 	}
 
+	/**
+	 * Returns whether this breakpoint waits for another breakpoint that has not been hit yet.
+	 *
+	 * @return <code>true</code> if a dependency is enabled and its breakpoint has not been hit
+	 * @throws CoreException
+	 *             if the dependency state cannot be read
+	 */
+	public boolean isWaitingForDependency() throws CoreException {
+		if (!isDependencyEnabled() || !hasDependentBreakpoint()) {
+			return false;
+		}
+		IJavaBreakpoint dependency = getDependentBreakpoint();
+		return dependency != null && !dependency.hasBeenHit();
+	}
+
 	protected void disableTriggerPoint(@SuppressWarnings("unused") Event event) {
 		try{
 			if (isTriggerPoint() && isEnabled()) {
+				// A trigger point whose prerequisite is not met will not suspend, so it must not deactivate the trigger points either.
+				if (isWaitingForDependency()) {
+					return;
+				}
 				if (this instanceof JavaLineBreakpoint) {
 					JavaLineBreakpoint lbp = (JavaLineBreakpoint) this;
 					if (lbp.hasCondition()) {
@@ -763,7 +1017,6 @@ public abstract class JavaBreakpoint extends Breakpoint implements IJavaBreakpoi
 				}
 			}
 		}
-
 		// fire change notification if required
 		if (changed) {
 			fireChanged();
@@ -1515,4 +1768,6 @@ public abstract class JavaBreakpoint extends Breakpoint implements IJavaBreakpoi
 	public void setDisableOnHit(boolean disable) {
 		disableOnHit = disable;
 	}
+
+
 }
