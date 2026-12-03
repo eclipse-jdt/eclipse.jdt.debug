@@ -1,5 +1,5 @@
 /*******************************************************************************
- * Copyright (c) 2019, 2020 Jesper Steen Møller and others.
+ * Copyright (c) 2019, 2026 Jesper Steen Møller and others.
  *
  * This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License 2.0
@@ -91,7 +91,7 @@ public class RemoteEvaluatorBuilder {
 		FunctionalEvalVisitor visitor = new FunctionalEvalVisitor();
 		node.accept(visitor);
 		String castExpression = "(" + expectedResult.getQualifiedName() + ")"; //$NON-NLS-1$//$NON-NLS-2$
-		this.snippet = castExpression + "(" + visitor.buffer.toString() + ")"; //$NON-NLS-1$//$NON-NLS-2$
+		this.snippet = castExpression + "(" + visitor.getSourceWithNlsTags() + ")"; //$NON-NLS-1$//$NON-NLS-2$
 	}
 
 	public String getSnippet() {
@@ -240,6 +240,11 @@ public class RemoteEvaluatorBuilder {
 
 		private int indent = 2;
 
+		/**
+		 * Number of string literals written to the buffer, by zero based line.
+		 */
+		private final Map<Integer, Integer> stringLiteralsPerLine = new HashMap<>();
+
 		private final Map<IBinding, String> localBindings = new HashMap<>();
 
 		public FunctionalEvalVisitor() {
@@ -263,6 +268,31 @@ public class RemoteEvaluatorBuilder {
 
 		void addLocalBinding(IBinding binding, String name) {
 			localBindings.put(binding, name);
+		}
+
+		/**
+		 * Returns the serialized source with a NON-NLS tag appended to every line that contains string literals. The snippet is compiled with the
+		 * project's compiler options, so without the tags a project that reports non-externalized strings as errors can never evaluate a snippet that
+		 * contains a string literal.
+		 */
+		private String getSourceWithNlsTags() {
+			if (stringLiteralsPerLine.isEmpty()) {
+				return buffer.toString();
+			}
+			String[] lines = buffer.toString().split("\n", -1); //$NON-NLS-1$
+			StringBuilder result = new StringBuilder();
+			for (int i = 0; i < lines.length; i++) {
+				result.append(lines[i]);
+				int literals = stringLiteralsPerLine.getOrDefault(Integer.valueOf(i), Integer.valueOf(0)).intValue();
+				for (int n = 1; n <= literals; n++) {
+					result.append("//$NON-NLS-").append(n).append('$'); //$NON-NLS-1$
+				}
+				if (i < lines.length - 1 || literals > 0) {
+					// a line comment must end with a line break, also for the last line
+					result.append('\n');
+				}
+			}
+			return result.toString();
 		}
 
 		void printIndent() {
@@ -1608,6 +1638,13 @@ public class RemoteEvaluatorBuilder {
 		@Override
 		public boolean visit(StringLiteral node) {
 			buffer.append(node.getEscapedValue());
+			int line = 0;
+			for (int i = 0; i < buffer.length(); i++) {
+				if (buffer.charAt(i) == '\n') {
+					line++;
+				}
+			}
+			stringLiteralsPerLine.merge(Integer.valueOf(line), Integer.valueOf(1), Integer::sum);
 			return false;
 		}
 
