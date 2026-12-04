@@ -18,6 +18,7 @@ import org.eclipse.core.runtime.Path;
 import org.eclipse.debug.core.ILaunchConfiguration;
 import org.eclipse.debug.core.model.IValue;
 import org.eclipse.jdt.core.IJavaProject;
+import org.eclipse.jdt.core.JavaCore;
 import org.eclipse.jdt.debug.core.IJavaThread;
 import org.eclipse.jdt.debug.testplugin.JavaProjectHelper;
 import org.eclipse.jdt.debug.testplugin.JavaTestPlugin;
@@ -100,6 +101,24 @@ public class LambdaExpressionEvalTest extends AbstractDebugTest {
 
 		assertNotNull("value is null", value);
 		assertEquals("value is not $22.00", "$22.00", value.getValueString());
+	}
+
+	public void testBug1068_EvalLambdaWithStringLiteral_NonNlsAsError_ExpectSuccessfulEval() throws Exception {
+		IJavaProject project = getProjectContext();
+		String oldNls = project.getOption(JavaCore.COMPILER_PB_NON_NLS_STRING_LITERAL, false);
+		try {
+			project.setOption(JavaCore.COMPILER_PB_NON_NLS_STRING_LITERAL, JavaCore.ERROR);
+			debugWithBreakpoint("Bug573589", 9);
+			IValue value = doEval(javaThread, "Stream.of(\"a\", \"b\").anyMatch(v -> \"a\".equals(v));");
+			assertNotNull("value is null", value);
+			assertEquals("value is not true", "true", value.getValueString());
+		} finally {
+			if (oldNls == null) {
+				project.setOption(JavaCore.COMPILER_PB_NON_NLS_STRING_LITERAL, JavaCore.IGNORE);
+			} else {
+				project.setOption(JavaCore.COMPILER_PB_NON_NLS_STRING_LITERAL, oldNls);
+			}
+		}
 	}
 
 	private void debugWithBreakpoint(String testClass, int lineNumber) throws Exception {
