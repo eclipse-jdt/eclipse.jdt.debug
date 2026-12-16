@@ -1450,6 +1450,10 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 		try {
 			if (!(breakpoint.isTriggerPoint())) {
 				if (DebugPlugin.getDefault().getBreakpointManager().hasActiveTriggerPoints()){
+					// The breakpoint is skipped, but a breakpoint that others wait for must still count as reached.
+					if (breakpoint.isDependencyBreakpoint() && !breakpoint.isWaitingForDependency() && isConditionSatisfied(breakpoint)) {
+						breakpoint.setHit(true);
+					}
 					fSuspendVoteInProgress = false;
 					return false;
 				}
@@ -1497,7 +1501,8 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 					}
 				}
 				try {
-					if (breakpoint.isTriggerPoint()) {
+					// A trigger point that is still waiting for its prerequisite will not suspend, so it must not deactivate the trigger points
+					if (breakpoint.isTriggerPoint() && !breakpoint.isWaitingForDependency()) {
 						DebugPlugin.getDefault().getBreakpointManager().enableTriggerPoints(null, false);
 						// make a note that we auto-disabled the trigger point for this breakpoint.
 						// we re enable it at cleanup of JDITarget
@@ -1509,11 +1514,53 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 		}
 
 		try {
-			if (resumeOnHit && breakpoint.getSuspendPolicy() == IJavaBreakpoint.RESUME_ON_HIT) {
+			if (!resumeOnHit && breakpoint.isDependencyBreakpoint()) {
 				synchronized (this) {
 					fSuspendVoteInProgress = false;
-					return false; // Won't be suspended
+					return false;
 				}
+			}
+			if (resumeOnHit && breakpoint.getSuspendPolicy() == IJavaBreakpoint.RESUME_ON_HIT) {
+				if (breakpoint.isDependencyEnabled() && breakpoint.hasDependentBreakpoint()) {
+					IJavaBreakpoint dependent = breakpoint.getDependentBreakpoint();
+					if (dependent != null && !dependent.hasBeenHit()) {
+						synchronized (this) {
+							fSuspendVoteInProgress = false;
+							return false;
+						}
+					}
+				}
+				// The one-shot resume must be consumed by exactly one hit. A concurrent hit that
+				// loses the race follows the normal suspension handling below.
+				if (!breakpoint.isDependencyBreakpoint() || breakpoint.consumeResumeOnHit()) {
+					resetSatisfiedDependency(breakpoint);
+					if (breakpoint.isDependencyBreakpoint()) {
+						handleDisableOnHit(breakpoint);
+					}
+					synchronized (this) {
+						fSuspendVoteInProgress = false;
+						return false; // Won't be suspended
+					}
+				}
+			}
+		} catch (CoreException e) {
+			logError(e);
+		}
+
+		handleDisableOnHit(breakpoint);
+		try {
+			if (breakpoint.isDependencyEnabled() && breakpoint.hasDependentBreakpoint()) {
+				IJavaBreakpoint dependent = breakpoint.getDependentBreakpoint();
+				if (dependent != null && !dependent.hasBeenHit()) {
+					synchronized (this) {
+						fSuspendVoteInProgress = false;
+						return false;
+					}
+				}
+			}
+			resetSatisfiedDependency(breakpoint);
+			if (breakpoint.isDependencyBreakpoint()) {
+				breakpoint.setHit(true);
 			}
 		} catch (CoreException e) {
 			logError(e);
@@ -1522,9 +1569,7 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 		// poll listeners without holding lock on thread
 		boolean suspend = true;
 		try {
-
-			suspend = JDIDebugPlugin.getDefault().fireBreakpointHit(this,
-					breakpoint);
+			suspend = JDIDebugPlugin.getDefault().fireBreakpointHit(this, breakpoint);
 		} finally {
 			synchronized (this) {
 				fSuspendVoteInProgress = false;
@@ -1535,10 +1580,56 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 				}
 			}
 		}
-		if (suspend) {
-			handleDisableOnHit(breakpoint);
-		}
 		return suspend;
+	}
+
+	/**
+	 * Called when the given breakpoint is hit while its prerequisite (dependency) breakpoint has been hit: the prerequisite has served its purpose,
+	 * so its hit state is reset. This way the dependency starts afresh the next time (for example in a new launch) and does not need to be removed.
+	 * <p>
+	 * If several breakpoints wait for the same prerequisite, its hit state is reset once every one of them has been released, as it would
+	 * otherwise never release the remaining ones.
+	 * </p>
+	 */
+	private void resetSatisfiedDependency(JavaBreakpoint waiting) throws CoreException {
+		if (!waiting.isDependencyEnabled() || !waiting.hasDependentBreakpoint()) {
+			return;
+		}
+		IJavaBreakpoint prerequisite = waiting.getDependentBreakpoint();
+		if (prerequisite == null || !prerequisite.hasBeenHit()) {
+			return;
+		}
+		waiting.setDependencyReleased(true);
+		IBreakpoint[] breakpoints = DebugPlugin.getDefault().getBreakpointManager().getBreakpoints();
+		for (IBreakpoint bp : breakpoints) {
+			if (bp instanceof JavaBreakpoint other && other.isDependencyEnabled() && other.hasDependentBreakpoint()
+					&& prerequisite.equals(other.getDependentBreakpoint()) && !other.isDependencyReleased()) {
+				return; // another breakpoint still waits for the prerequisite
+			}
+		}
+		prerequisite.setHit(false);
+		for (IBreakpoint bp : breakpoints) {
+			if (bp instanceof JavaBreakpoint other && other.hasDependentBreakpoint() && prerequisite.equals(other.getDependentBreakpoint())) {
+				other.setDependencyReleased(false);
+			}
+		}
+	}
+
+	/**
+	 * Returns whether the condition of the given breakpoint (if any) is satisfied. Used for breakpoints that are skipped while trigger points are
+	 * active, to decide whether they still count as reached. A condition that is false, cannot be evaluated or has errors is not satisfied, as the
+	 * breakpoint would not have been hit regularly.
+	 */
+	private boolean isConditionSatisfied(JavaBreakpoint breakpoint) {
+		if (!(breakpoint instanceof JavaLineBreakpoint lbp) || !lbp.hasCondition()) {
+			return true;
+		}
+		if (isPerformingEvaluation()) {
+			return false;
+		}
+		ConditionalBreakpointHandler handler = new ConditionalBreakpointHandler();
+		int vote = handler.breakpointHit(this, breakpoint);
+		return vote != IJavaBreakpointListener.DONT_SUSPEND && !handler.hasErrors();
 	}
 
 	/**

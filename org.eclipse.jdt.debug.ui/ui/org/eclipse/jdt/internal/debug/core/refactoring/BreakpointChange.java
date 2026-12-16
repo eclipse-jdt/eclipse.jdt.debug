@@ -14,11 +14,15 @@
 package org.eclipse.jdt.internal.debug.core.refactoring;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.OperationCanceledException;
+import org.eclipse.debug.core.DebugPlugin;
 import org.eclipse.debug.core.model.IBreakpoint;
 import org.eclipse.debug.internal.ui.IInternalDebugUIConstants;
 import org.eclipse.jdt.core.ICompilationUnit;
@@ -52,6 +56,18 @@ public abstract class BreakpointChange extends Change {
 	 */
 	protected static final int NO_LINE_NUMBER = -1;
 
+	/**
+	 * Replacement breakpoints created by changes of the current refactoring, keyed by the breakpoint they replace. It lets related breakpoints that
+	 * are replaced by the same refactoring be connected to each other's replacements, independent of the order in which the changes are performed.
+	 */
+	private static final Map<IJavaBreakpoint, IJavaBreakpoint> REPLACEMENTS = Collections.synchronizedMap(new WeakHashMap<>());
+
+	/**
+	 * A breakpoint that waits for the original breakpoint, together with the enabled state of that dependency.
+	 */
+	private record WaitingBreakpoint(IJavaBreakpoint breakpoint, boolean dependencyEnabled) {
+	}
+
 	private final IJavaBreakpoint fBreakpoint;
 	private final String fTypeName;
 	private final int fHitCount;
@@ -60,6 +76,11 @@ public abstract class BreakpointChange extends Change {
 	private final IJavaThread[] fThreadFilters;
 	private final boolean fEnabled;
 	private final String fWorkingSetNames;
+	// dependency state, captured while the markers are still valid
+	private final IJavaBreakpoint fDependency;
+	private final boolean fDependencyEnabled;
+	private final boolean fIsDependencyBreakpoint;
+	private final List<WaitingBreakpoint> fWaitingBreakpoints = new ArrayList<>();
 
 	/**
 	 * Constructor
@@ -73,6 +94,15 @@ public abstract class BreakpointChange extends Change {
 		fThreadFilters = breakpoint.getThreadFilters();
 		fEnabled = breakpoint.isEnabled();
 		fWorkingSetNames = (String) breakpoint.getMarker().getAttribute(IInternalDebugUIConstants.WORKING_SET_NAME);
+		fDependency = breakpoint.hasDependentBreakpoint() ? breakpoint.getDependentBreakpoint() : null;
+		fDependencyEnabled = fDependency != null && breakpoint.isDependencyEnabled();
+		fIsDependencyBreakpoint = breakpoint.isDependencyBreakpoint();
+		for (IBreakpoint bp : DebugPlugin.getDefault().getBreakpointManager().getBreakpoints()) {
+			if (bp instanceof IJavaBreakpoint waiting && !waiting.equals(breakpoint) && waiting.hasDependentBreakpoint()
+					&& breakpoint.equals(waiting.getDependentBreakpoint())) {
+				fWaitingBreakpoints.add(new WaitingBreakpoint(waiting, waiting.isDependencyEnabled()));
+			}
+		}
 	}
 
 	/**
@@ -90,6 +120,61 @@ public abstract class BreakpointChange extends Change {
 			breakpoint.setThreadFilter(filter);
 		}
 		breakpoint.setEnabled(fEnabled);
+		applyDependencies(breakpoint);
+	}
+
+	/**
+	 * Carries the dependency state of the original breakpoint, as captured when this change was created, over to its replacement. The original
+	 * breakpoint (and the breakpoints related to it) are not read here, as their markers may already be gone when the refactoring has moved the
+	 * underlying resource.
+	 * <ul>
+	 * <li>If the original breakpoint waited for another breakpoint, the replacement waits for it too, with the same enabled state.</li>
+	 * <li>If the original breakpoint was a dependency of other breakpoints, those breakpoints are reconnected to the replacement, keeping their
+	 * enabled state.</li>
+	 * </ul>
+	 * Breakpoints that are replaced by the same refactoring are connected to each other's replacements, whichever change is performed first.
+	 * Failing to carry over the dependencies is logged and does not fail the change.
+	 *
+	 * @param breakpoint the new breakpoint
+	 */
+	private void applyDependencies(IJavaBreakpoint breakpoint) {
+		REPLACEMENTS.put(fBreakpoint, breakpoint);
+		try {
+			// If the dependency is replaced by a later change, that change reconnects this breakpoint.
+			IJavaBreakpoint dependency = fDependency == null ? null : getReplacement(fDependency);
+			if (dependency != null && isUsable(dependency)) {
+				breakpoint.setDependentBreakpoint(dependency);
+				breakpoint.setDependencyEnabled(fDependencyEnabled);
+			}
+			if (fIsDependencyBreakpoint) {
+				breakpoint.setDependencyBreakpoint(true);
+				breakpoint.setHit(fBreakpoint.hasBeenHit());
+			}
+		} catch (CoreException e) {
+			JDIDebugUIPlugin.log(e);
+		}
+		for (WaitingBreakpoint waitingBreakpoint : fWaitingBreakpoints) {
+			// If the waiting breakpoint is replaced by a later change, that change connects its replacement to this one.
+			IJavaBreakpoint waiting = getReplacement(waitingBreakpoint.breakpoint());
+			if (waiting == breakpoint || !isUsable(waiting)) {
+				continue;
+			}
+			try {
+				waiting.setDependentBreakpoint(breakpoint);
+				waiting.setDependencyEnabled(waitingBreakpoint.dependencyEnabled());
+			} catch (CoreException e) {
+				JDIDebugUIPlugin.log(e);
+			}
+		}
+	}
+
+	private static IJavaBreakpoint getReplacement(IJavaBreakpoint original) {
+		IJavaBreakpoint replacement = REPLACEMENTS.get(original);
+		return replacement != null ? replacement : original;
+	}
+
+	private static boolean isUsable(IJavaBreakpoint breakpoint) {
+		return breakpoint.getMarker() != null && breakpoint.getMarker().exists();
 	}
 
 	/**

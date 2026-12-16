@@ -629,11 +629,43 @@ public class JDIDebugTarget extends JDIDebugElement implements
 		manager.addBreakpointListener(this);
 		IBreakpoint[] bps = manager.getBreakpoints(JDIDebugModel
 				.getPluginIdentifier());
+		resetDependencyState(bps);
 		for (IBreakpoint bp : bps) {
 			if (bp instanceof IJavaBreakpoint) {
 				breakpointAdded(bp);
 			}
 		}
+	}
+
+	/**
+	 * Resets the dependency state of the given breakpoints ("has been hit" and "released by its prerequisite"). It is valid for one launch only,
+	 * so a prerequisite that was hit but never consumed (for example because the program ended before the waiting breakpoint was reached) does
+	 * not leak into this launch. The state is kept while another Java launch is still running, as that launch may rely on it.
+	 *
+	 * @param breakpoints
+	 *            the breakpoints about to be installed in this target
+	 */
+	private void resetDependencyState(IBreakpoint[] breakpoints) {
+		if (isAnotherTargetRunning()) {
+			return;
+		}
+		for (IBreakpoint bp : breakpoints) {
+			if (bp instanceof JavaBreakpoint javaBreakpoint) {
+				javaBreakpoint.resetDependencyState();
+			}
+		}
+	}
+
+	/**
+	 * Returns whether a Java debug target other than this one is still running.
+	 */
+	private boolean isAnotherTargetRunning() {
+		for (IDebugTarget target : DebugPlugin.getDefault().getLaunchManager().getDebugTargets()) {
+			if (target != this && target instanceof JDIDebugTarget && !target.isTerminated() && !target.isDisconnected()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
