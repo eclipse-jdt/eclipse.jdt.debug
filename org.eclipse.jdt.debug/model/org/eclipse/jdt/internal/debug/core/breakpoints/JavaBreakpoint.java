@@ -338,7 +338,11 @@ public abstract class JavaBreakpoint extends Breakpoint implements IJavaBreakpoi
 			return;
 		}
 		JDIThread thread = target.findThread(threadRef);
-		if (thread == null || thread.isIgnoringBreakpoints()) {
+		if (thread == null) {
+			return;
+		}
+		if (thread.isIgnoringBreakpoints()) {
+			thread.skipBreakpointCompletion(this);
 			return;
 		}
 		if (event instanceof ClassPrepareEvent) {

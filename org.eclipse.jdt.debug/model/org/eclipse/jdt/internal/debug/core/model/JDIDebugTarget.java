@@ -1725,6 +1725,19 @@ public class JDIDebugTarget extends JDIDebugElement implements
 	}
 
 	/**
+	 * Returns whether a breakpoint hit that suspends the VM is still being handled.
+	 */
+	boolean isVMSuspendPending() {
+		Iterator<JDIThread> threads = getThreadIterator();
+		while (threads.hasNext()) {
+			if (threads.next().isVMSuspendPending()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Notifies this VM it has been suspended by the given breakpoint
 	 *
 	 * @param breakpoint

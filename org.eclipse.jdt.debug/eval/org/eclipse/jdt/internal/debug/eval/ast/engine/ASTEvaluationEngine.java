@@ -84,6 +84,11 @@ import com.sun.jdi.ObjectReference;
 @SuppressWarnings("restriction")
 public class ASTEvaluationEngine implements IAstEvaluationEngine {
 	public static final String ANONYMOUS_VAR_PREFIX = "val$"; //$NON-NLS-1$
+	/**
+	 * Evaluation detail flag for evaluations that must not run while a breakpoint hit is being handled.
+	 */
+	public static final int NOT_DURING_BREAKPOINT_HIT = 0x0200;
+
 	private static final int EVALUATION_DETAIL_BITMASK = DebugEvent.EVALUATION | DebugEvent.EVALUATION_IMPLICIT;
 	private static final String QN_OBJECT = "java.lang.Object"; //$NON-NLS-1$
 	private static final String OBJECT_SIGNATURE = "Ljava/lang/Object;"; //$NON-NLS-1$
@@ -772,6 +777,8 @@ public class ASTEvaluationEngine implements IAstEvaluationEngine {
 
 		private final boolean fDisableGcOnResult;
 
+		private final boolean fAllowDuringBreakpointHit;
+
 		public EvalRunnable(InstructionSequence expression, IJavaThread thread, IRuntimeContext context, IEvaluationListener listener, int evaluationDetail, boolean hitBreakpoints) {
 			fExpression = expression;
 			fThread = thread;
@@ -780,6 +787,7 @@ public class ASTEvaluationEngine implements IAstEvaluationEngine {
 			fEvaluationDetail = (evaluationDetail & EVALUATION_DETAIL_BITMASK);
 			fHitBreakpoints = hitBreakpoints;
 			fDisableGcOnResult = (evaluationDetail & IAstEvaluationEngine.DISABLE_GC_ON_RESULT) != 0;
+			fAllowDuringBreakpointHit = (evaluationDetail & NOT_DURING_BREAKPOINT_HIT) == 0;
 		}
 
 		@Override
@@ -889,7 +897,7 @@ public class ASTEvaluationEngine implements IAstEvaluationEngine {
 			CoreException exception = null;
 			long start = System.currentTimeMillis();
 			try {
-				fThread.runEvaluation(er, null, fEvaluationDetail, fHitBreakpoints);
+				((JDIThread) fThread).runEvaluation(er, null, fEvaluationDetail, fHitBreakpoints, fAllowDuringBreakpointHit);
 			} catch (DebugException e) {
 				exception = e;
 			}

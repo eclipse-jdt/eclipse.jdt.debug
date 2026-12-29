@@ -32,6 +32,7 @@ import org.eclipse.jdt.debug.eval.IEvaluationResult;
 import org.eclipse.jdt.internal.debug.core.JDIDebugPlugin;
 import org.eclipse.jdt.internal.debug.core.JavaDebugUtils;
 import org.eclipse.jdt.internal.debug.core.model.JDIThread;
+import org.eclipse.jdt.internal.debug.eval.ast.engine.ASTEvaluationEngine;
 import org.eclipse.jdt.internal.debug.ui.display.JavaInspectExpression;
 
 public class JavaWatchExpressionDelegate implements IWatchExpressionDelegate {
@@ -94,7 +95,8 @@ public class JavaWatchExpressionDelegate implements IWatchExpressionDelegate {
 		if (javaThread.isSuspended() && ((JDIThread)javaThread).isInvokingMethod()) {
 			return false;
 		}
-		return true;
+		// the hit may still resume the thread, a final suspend evaluates again
+		return !((JDIThread) javaThread).isBreakpointHitPending();
 	}
 
 	/**
@@ -110,6 +112,11 @@ public class JavaWatchExpressionDelegate implements IWatchExpressionDelegate {
 
 		@Override
 		public void run() {
+			IJavaThread thread = (IJavaThread) fStackFrame.getThread();
+			if (!thread.isSuspended() || !preEvaluationCheck(thread)) {
+				fListener.watchEvaluationFinished(null);
+				return;
+			}
 			IJavaProject project = JavaDebugUtils.resolveJavaProject(fStackFrame);
 			if (project == null) {
 				fListener.watchEvaluationFinished(null);
@@ -146,7 +153,7 @@ public class JavaWatchExpressionDelegate implements IWatchExpressionDelegate {
 				}
 			};
 			try {
-				evaluationEngine.evaluate(fExpressionText, fStackFrame, listener, DebugEvent.EVALUATION_IMPLICIT, false);
+				evaluationEngine.evaluate(fExpressionText, fStackFrame, listener, DebugEvent.EVALUATION_IMPLICIT | ASTEvaluationEngine.NOT_DURING_BREAKPOINT_HIT, false);
 			} catch (DebugException e) {
 				JDIDebugPlugin.log(e);
 				fListener.watchEvaluationFinished(null);
