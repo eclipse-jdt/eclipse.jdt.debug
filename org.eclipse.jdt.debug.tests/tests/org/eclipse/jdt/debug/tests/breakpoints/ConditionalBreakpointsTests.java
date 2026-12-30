@@ -13,16 +13,33 @@
  *******************************************************************************/
 package org.eclipse.jdt.debug.tests.breakpoints;
 
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.eclipse.debug.core.DebugEvent;
+import org.eclipse.debug.core.DebugException;
 import org.eclipse.debug.core.model.IBreakpoint;
 import org.eclipse.debug.core.model.IStackFrame;
+import org.eclipse.debug.core.model.IThread;
 import org.eclipse.debug.core.model.IVariable;
 import org.eclipse.debug.internal.ui.views.console.ProcessConsole;
+import org.eclipse.jdt.core.dom.Message;
+import org.eclipse.jdt.debug.core.IJavaBreakpoint;
+import org.eclipse.jdt.debug.core.IJavaBreakpointListener;
+import org.eclipse.jdt.debug.core.IJavaDebugTarget;
 import org.eclipse.jdt.debug.core.IJavaLineBreakpoint;
 import org.eclipse.jdt.debug.core.IJavaPrimitiveValue;
 import org.eclipse.jdt.debug.core.IJavaStackFrame;
 import org.eclipse.jdt.debug.core.IJavaThread;
+import org.eclipse.jdt.debug.core.IJavaType;
+import org.eclipse.jdt.debug.core.JDIDebugModel;
 import org.eclipse.jdt.debug.tests.AbstractDebugTest;
 import org.eclipse.jdt.debug.tests.TestUtil;
+import org.eclipse.jdt.internal.debug.core.model.JDIThread;
+import org.eclipse.jdt.internal.debug.ui.JavaWatchExpressionDelegate;
 
 /**
  * Tests conditional breakpoints.
@@ -538,6 +555,164 @@ public class ConditionalBreakpointsTests extends AbstractDebugTest {
 			assertNotNull(thread);
 			terminateAndRemove(thread);
 			removeAllBreakpoints();
+		}
+	}
+
+	/**
+	 * Tests that a watch expression started during a suspend vote does not break the condition of the next breakpoint.
+	 */
+	public void testWatchExpressionDuringSuspendVote() throws Exception {
+		doTestWatchExpressionDuringSuspendVote(IJavaBreakpoint.SUSPEND_THREAD);
+	}
+
+	/**
+	 * Tests that a watch expression started during the vote of a breakpoint suspending the VM does not break the condition of the next breakpoint.
+	 */
+	public void testWatchExpressionDuringSuspendVMVote() throws Exception {
+		doTestWatchExpressionDuringSuspendVote(IJavaBreakpoint.SUSPEND_VM);
+	}
+
+	private void doTestWatchExpressionDuringSuspendVote(int suspendPolicy) throws Exception {
+		String typeName = "HitCountLooper";
+		IJavaLineBreakpoint resumed = createLineBreakpoint(20, typeName);
+		resumed.setSuspendPolicy(suspendPolicy);
+		IJavaLineBreakpoint conditional = createConditionalLineBreakpoint(19, typeName, "i == 3", true);
+		conditional.setSuspendPolicy(suspendPolicy);
+
+		AtomicBoolean watchStarted = new AtomicBoolean();
+		AtomicBoolean watchRefused = new AtomicBoolean();
+		IJavaBreakpointListener listener = new BreakpointHitListener(resumed, hitThread -> {
+			if (watchStarted.compareAndSet(false, true)) {
+				CountDownLatch finished = new CountDownLatch(1);
+				// outlasts the vote, but ends before the next hit; a method call would resume the thread
+				String expression = "int sum = i; for (int x = 0; x < 100000; x++) { sum += x; } return sum;";
+				new JavaWatchExpressionDelegate().evaluateExpression(expression, hitThread.getTopStackFrame(), result -> {
+					watchRefused.set(result == null);
+					finished.countDown();
+				});
+				long timeoutNanos = System.nanoTime() + DEFAULT_TIMEOUT * 1_000_000L;
+				while (!hitThread.isPerformingEvaluation() && finished.getCount() > 0 && System.nanoTime() < timeoutNanos) {
+					Thread.sleep(1);
+				}
+			}
+			return IJavaBreakpointListener.DONT_SUSPEND;
+		});
+
+		IJavaThread thread = null;
+		JDIDebugModel.addJavaBreakpointListener(listener);
+		try {
+			thread = launchToLineBreakpoint(typeName, conditional);
+			IVariable var = findVariable((IJavaStackFrame) thread.getTopStackFrame(), "i");
+			assertNotNull("Could not find variable 'i'", var);
+			assertEquals("Suspended at the wrong hit", 3, ((IJavaPrimitiveValue) var.getValue()).getIntValue());
+			assertTrue("Watch expression should be refused during the vote", watchRefused.get());
+		} finally {
+			JDIDebugModel.removeJavaBreakpointListener(listener);
+			terminateAndRemove(thread);
+			removeAllBreakpoints();
+		}
+	}
+
+	/**
+	 * Tests that evaluations can be refused on all threads until the hit of a breakpoint suspending the VM is handled.
+	 */
+	public void testRefuseEvaluationDuringBreakpointHit() throws Exception {
+		String typeName = "HitCountLooper";
+		IJavaLineBreakpoint bp = createLineBreakpoint(19, typeName);
+		bp.setSuspendPolicy(IJavaBreakpoint.SUSPEND_VM);
+
+		Map<IThread, String> outcomes = new ConcurrentHashMap<>();
+		IJavaBreakpointListener listener = new BreakpointHitListener(bp, hitThread -> {
+			for (IThread each : hitThread.getDebugTarget().getThreads()) {
+				outcomes.put(each, evaluateOutsideBreakpointHit((JDIThread) each));
+			}
+			return IJavaBreakpointListener.SUSPEND;
+		});
+
+		IJavaThread thread = null;
+		JDIDebugModel.addJavaBreakpointListener(listener);
+		try {
+			thread = launchToLineBreakpoint(typeName, bp);
+			assertEquals("Evaluations should be refused during the breakpoint hit", Set.of(REFUSED), Set.copyOf(outcomes.values()));
+			assertEquals("Evaluation should start once the thread is suspended", STARTED, evaluateOutsideBreakpointHit((JDIThread) thread));
+			// threads without frames never evaluate
+			boolean otherStarted = false;
+			for (IThread each : outcomes.keySet()) {
+				otherStarted |= each != thread && STARTED.equals(evaluateOutsideBreakpointHit((JDIThread) each));
+			}
+			assertTrue("Evaluation should start in another thread once the VM is suspended", otherStarted);
+		} finally {
+			JDIDebugModel.removeJavaBreakpointListener(listener);
+			terminateAndRemove(thread);
+			removeAllBreakpoints();
+		}
+	}
+
+	private static final String STARTED = "started";
+	private static final String REFUSED = "refused";
+
+	private static String evaluateOutsideBreakpointHit(JDIThread thread) {
+		AtomicBoolean started = new AtomicBoolean();
+		try {
+			thread.runEvaluation((_, _) -> started.set(true), null, DebugEvent.EVALUATION_IMPLICIT, false, false);
+		} catch (DebugException e) {
+			return e.getStatus().getCode() == IJavaThread.ERR_THREAD_NOT_SUSPENDED ? REFUSED : e.toString();
+		}
+		return started.get() ? STARTED : "not run";
+	}
+
+	private interface HitHandler {
+		int breakpointHit(IJavaThread thread) throws Exception;
+	}
+
+	/**
+	 * Handles the hits of a single breakpoint.
+	 */
+	private static class BreakpointHitListener implements IJavaBreakpointListener {
+
+		private final IJavaBreakpoint fBreakpoint;
+		private final HitHandler fHandler;
+
+		BreakpointHitListener(IJavaBreakpoint breakpoint, HitHandler handler) {
+			fBreakpoint = breakpoint;
+			fHandler = handler;
+		}
+
+		@Override
+		public int breakpointHit(IJavaThread thread, IJavaBreakpoint breakpoint) {
+			if (breakpoint != fBreakpoint) {
+				return DONT_CARE;
+			}
+			try {
+				return fHandler.breakpointHit(thread);
+			} catch (Exception e) {
+				throw new IllegalStateException(e);
+			}
+		}
+
+		@Override
+		public void addingBreakpoint(IJavaDebugTarget target, IJavaBreakpoint breakpoint) {
+		}
+
+		@Override
+		public int installingBreakpoint(IJavaDebugTarget target, IJavaBreakpoint breakpoint, IJavaType type) {
+			return DONT_CARE;
+		}
+
+		@Override
+		public void breakpointInstalled(IJavaDebugTarget target, IJavaBreakpoint breakpoint) {
+		}
+
+		@Override
+		public void breakpointRemoved(IJavaDebugTarget target, IJavaBreakpoint breakpoint) {
+		}
+
+		@Override
+		public void breakpointHasRuntimeException(IJavaLineBreakpoint breakpoint, DebugException exception) {
+		}
+
+		@Override
+		public void breakpointHasCompilationErrors(IJavaLineBreakpoint breakpoint, Message[] errors) {
 		}
 	}
 }

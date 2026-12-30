@@ -20,7 +20,9 @@ import java.text.MessageFormat;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Vector;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.core.runtime.CoreException;
@@ -243,6 +245,16 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 	 * @since 3.5
 	 */
 	private volatile boolean fSuspendVoteInProgress;
+
+	/**
+	 * The breakpoint of the suspend vote in progress, or <code>null</code>.
+	 */
+	private volatile JavaBreakpoint fVotingBreakpoint;
+
+	/**
+	 * The breakpoints that were hit and whose handling is not completed yet, with whether they suspend the whole VM.
+	 */
+	private final Map<JavaBreakpoint, Boolean> fPendingBreakpoints = new ConcurrentHashMap<>();
 
 	/**
 	 * The kind of step that was originally requested. Zero or more 'secondary
@@ -830,6 +842,14 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 	public void runEvaluation(IEvaluationRunnable evaluation,
 			IProgressMonitor monitor, int evaluationDetail,
 			boolean hitBreakpoints) throws DebugException {
+		runEvaluation(evaluation, monitor, evaluationDetail, hitBreakpoints, true);
+	}
+
+	/**
+	 * Runs the evaluation like {@link #runEvaluation(IEvaluationRunnable, IProgressMonitor, int, boolean)}, but fails if
+	 * <code>allowDuringBreakpointHit</code> is <code>false</code> and a breakpoint hit is still being handled.
+	 */
+	public void runEvaluation(IEvaluationRunnable evaluation, IProgressMonitor monitor, int evaluationDetail, boolean hitBreakpoints, boolean allowDuringBreakpointHit) throws DebugException {
 		if (isPerformingEvaluation()) {
 			requestFailed(
 					JDIDebugModelMessages.JDIThread_Cannot_perform_nested_evaluations,
@@ -842,9 +862,17 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 					null, IJavaThread.ERR_THREAD_NOT_SUSPENDED);
 		}
 
-		synchronized (fEvaluationLock) {
-			fEvaluationRunnable = evaluation;
-			fHonorBreakpoints = hitBreakpoints;
+		// atomic with the start and the completion of a breakpoint hit
+		synchronized (this) {
+			if (!allowDuringBreakpointHit && (!isSuspended() || isBreakpointHitPending())) {
+				requestFailed(
+						JDIDebugModelMessages.JDIThread_Evaluation_failed___thread_not_suspended,
+						null, IJavaThread.ERR_THREAD_NOT_SUSPENDED);
+			}
+			synchronized (fEvaluationLock) {
+				fEvaluationRunnable = evaluation;
+				fHonorBreakpoints = hitBreakpoints;
+			}
 		}
 		boolean quiet = isSuspendVoteInProgress();
 		if (quiet) {
@@ -1413,6 +1441,9 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 		try {
 			return handleSuspendForBreakpointInternal(breakpoint);
 		} finally {
+			// also if the vote failed with an exception
+			fSuspendVoteInProgress = false;
+			fVotingBreakpoint = null;
 			fHandlingSuspendForBreakpoint.set(false);
 		}
 	}
@@ -1427,11 +1458,16 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 				return true;
 			}
 			fSuspendVoteInProgress = true;
+			fVotingBreakpoint = breakpoint;
+			fPendingBreakpoints.put(breakpoint, Boolean.FALSE);
+			// an overlapping evaluation can keep frames of the previous suspend
+			preserveStackFrames();
 			addCurrentBreakpoint(breakpoint);
 			try {
 				policy = breakpoint.getSuspendPolicy();
 			} catch (CoreException e) {
 				logError(e);
+				fSuspendVoteInProgress = false;
 				setRunning(true);
 				return false;
 			}
@@ -1439,6 +1475,8 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 			// update state to suspended but don't actually
 			// suspend unless a registered listener agrees
 			if (policy == IJavaBreakpoint.SUSPEND_VM) {
+				// before the other threads count as suspended
+				fPendingBreakpoints.put(breakpoint, Boolean.TRUE);
 				((JDIDebugTarget) getDebugTarget())
 						.prepareToSuspendByBreakpoint(breakpoint);
 				suspendedByVM();
@@ -1599,6 +1637,8 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 				int policy = breakpoint.getSuspendPolicy();
 				// suspend or resume
 				if (suspend) {
+					// suspend listeners may evaluate at once
+					fPendingBreakpoints.remove(breakpoint);
 					if (policy == IJavaBreakpoint.SUSPEND_VM) {
 						((JDIDebugTarget) getDebugTarget())
 								.suspendedByBreakpoint(breakpoint, false, set);
@@ -1624,8 +1664,31 @@ public class JDIThread extends JDIDebugElement implements IJavaThread {
 			} catch (CoreException e) {
 				logError(e);
 				setRunning(true);
+			} finally {
+				fPendingBreakpoints.remove(breakpoint);
 			}
 		}
+	}
+
+	/**
+	 * Called instead of {@link #completeBreakpointHandling} if breakpoints are ignored when the event set completes.
+	 */
+	public synchronized void skipBreakpointCompletion(JavaBreakpoint breakpoint) {
+		// an ignored hit nested in the evaluation of a condition does not end the outer hit
+		if (fVotingBreakpoint != breakpoint) {
+			fPendingBreakpoints.remove(breakpoint);
+		}
+	}
+
+	/**
+	 * Returns whether a breakpoint was hit, in this thread or suspending the VM, and it is not yet settled whether this thread suspends.
+	 */
+	public boolean isBreakpointHitPending() {
+		return !fPendingBreakpoints.isEmpty() || getJavaDebugTarget().isVMSuspendPending();
+	}
+
+	boolean isVMSuspendPending() {
+		return fPendingBreakpoints.containsValue(Boolean.TRUE);
 	}
 
 	@Override
