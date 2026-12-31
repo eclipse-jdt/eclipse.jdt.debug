@@ -125,7 +125,9 @@ public class WatchpointTests extends AbstractDebugTest {
 		try {
 			debugTarget= launchAndTerminate(typeName);
 		} finally {
-			terminateAndRemove(debugTarget);
+			if (debugTarget != null) {
+				terminateAndRemove(debugTarget);
+			}
 			removeAllBreakpoints();
 		}
 	}
