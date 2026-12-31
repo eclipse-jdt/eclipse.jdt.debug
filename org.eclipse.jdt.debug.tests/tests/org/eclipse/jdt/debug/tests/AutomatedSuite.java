@@ -8,6 +8,10 @@
  *
  * SPDX-License-Identifier: EPL-2.0
  *
+ * This is an implementation of an early-draft specification developed under the Java
+ * Community Process (JCP) and is made available for testing and evaluation purposes
+ * only. The code is not compatible with any specification of the JCP.
+ *
  * Contributors:
  *     IBM Corporation - initial API and implementation
  *     SAP SE - Support hyperlinks for stack entries with method signature
@@ -18,6 +22,7 @@ package org.eclipse.jdt.debug.tests;
 import org.eclipse.core.runtime.Platform;
 import org.eclipse.jdt.debug.test.stepping.ForceReturnTests;
 import org.eclipse.jdt.debug.test.stepping.StatementSteppingTests;
+import org.eclipse.jdt.debug.test.stepping.SteppingTestsForJava28;
 import org.eclipse.jdt.debug.test.stepping.StepFilterTests;
 import org.eclipse.jdt.debug.test.stepping.StepIntoSelectionTests;
 import org.eclipse.jdt.debug.test.stepping.StepIntoSelectionWithGenerics;
@@ -215,8 +220,9 @@ public class AutomatedSuite extends DebugSuite {
 		addTest(new TestSuite(ConfigurationEncodingTests.class));
 		addTest(new TestSuite(LaunchConfigurationManagerTests.class));
 		addTest(new TestSuite(LaunchConfigurationTests.class));
-		if (JavaProjectHelper.isJava27_Compatible()) {
+		if (JavaProjectHelper.isJava28_Compatible()) {
 			addTest(new TestSuite(InstanceMainMethodsTests.class));
+			addTest(new TestSuite(SteppingTestsForJava28.class));
 		}
 		addTest(new TestSuite(ProjectClasspathVariableTests.class));
 
